@@ -1,0 +1,9 @@
+{
+  "description": "ZigBee Color Control cluster (0x0300) 实现 ColorTemp 能力：色温值直接映射到 ZCL colorTemperature 属性 (0x0007)，范围 2700K~6500K。",
+  "mapping_id": "MAP.ColorTemp.ZB.Std",
+  "pid": "ColorTemp",
+  "protocol": "zigbee",
+  "default": true,
+  "downlink": {"cluster": "0x0300", "cmd": "0x0A", "payload_expr": "[round(value/10),0x07,0x00,0x21]"},
+  "uplink": {"cluster": "0x0300", "attr": "0x0007", "transform_expr": "round(raw*10)"}
+}

@@ -74,6 +74,10 @@ set(MQTT_SOURCES
     src/cloud_mqtt/mqtt_client.c
 )
 
+set(SIM_SOURCES
+    src/sim/zigbee_sim.c
+)
+
 set(COMMON_SOURCES
     src/device_query_service/device_query_service.c
     src/log.c
@@ -95,6 +99,25 @@ add_executable(otsl-gateway
 
 target_include_directories(otsl-gateway PRIVATE ${COMMON_INCLUDES})
 target_link_libraries(otsl-gateway PRIVATE
+    otsl_cjson
+    ${SQLITE3_LIBRARIES}
+    ${LIBUUID_LIBRARIES}
+    pthread
+    m
+)
+
+add_executable(otsl-zigbee-sim
+    ${SIM_SOURCES}
+    ${COMMON_SOURCES}
+    ${OTSL_ENGINE_SOURCES}
+    ${LOCAL_DEVICE_SOURCES}
+    ${HOME_DEVICE_SOURCES}
+    ${ORCHESTRATION_SOURCES}
+    ${ADAPTER_SOURCES}
+)
+
+target_include_directories(otsl-zigbee-sim PRIVATE ${COMMON_INCLUDES})
+target_link_libraries(otsl-zigbee-sim PRIVATE
     otsl_cjson
     ${SQLITE3_LIBRARIES}
     ${LIBUUID_LIBRARIES}

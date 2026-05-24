@@ -1,0 +1,31 @@
+{
+  "description": "仿真智能插座 ZigBee HA：仅 OnOff cluster",
+  "schema_version": "1.0",
+  "device_id": "ZB-SIM-PLUG-001",
+  "product_key": "PK-ORV-SIM-PLG",
+  "profile_id": "ORV.PLUG.BASIC",
+  "vendor": "ORVIBO",
+  "vendor_id": "0x1234",
+  "model": "SIM-SmartPlug",
+  "modelid": "ZB-PL-01",
+  "manufacturer": "ORVIBO Inc.",
+  "protocol": "zigbee",
+  "fw_version": "2.0.0-sim",
+  "hw_version": "v1.0",
+  "ieee_addr": "00:11:22:AA:BB:CC:DD:02",
+  "short_addr": "0xCCDD",
+  "heartbeat_interval_sec": 60,
+  "endpoints": [
+    {
+      "ep": 1,
+      "profile_id": "0x0104",
+      "device_id": "0x0009",
+      "in_clusters": ["0x0000","0x0006"],
+      "out_clusters": []
+    }
+  ],
+  "initial_states": {
+    "Power": false,
+    "Relay": false
+  }
+}

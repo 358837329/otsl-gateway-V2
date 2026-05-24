@@ -30,8 +30,8 @@ static int setup(void)
 
 static int test_load_count(void)
 {
-    TEST_ASSERT(mapping_pool_get_count() == 5,
-               "5 mappings loaded (3 ZB + 2 UART)");
+    TEST_ASSERT(mapping_pool_get_count() == 6,
+               "6 mappings loaded (4 ZB + 2 UART)");
     return 0;
 }
 

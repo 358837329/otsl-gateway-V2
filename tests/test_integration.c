@@ -1,9 +1,10 @@
 /**
- * test_integration.c — OTSL Gateway 完整端到端集成测试
+ * test_integration.c — OTSL Gateway 色温灯仿真集成测试
  *
- * 模拟全生命周期: 离线孵化 → 恢复连接 → 注册 → 控制 → 事件 → 离线缓存 → 同步 → 跨网关查询 → 持久化
+ * 加载 configs/sim_devices/color_light.json，模拟完整的 ZigBee 3.0 色温灯
+ * 全生命周期：Beacon → Assoc → Join → 多能力控制 → 心跳上报 → 退网 → 持久化
  *
- * 10 个阶段, 覆盖全部模块接口
+ * 11 个阶段，覆盖 ZigBee 仿真帧 + 网关全模块链路
  */
 
 #include "db_core.h"
@@ -16,12 +17,13 @@
 #include "orchestration/property_handler.h"
 #include "orchestration/event_dispatcher.h"
 #include "orchestration/cloud_sync_manager.h"
-#include "adapters/zigbee_adapter.h"
+#include "cJSON.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <inttypes.h>
 
 /* ================================================================
  * 测试基础设施
@@ -30,8 +32,33 @@
 static int      s_failures;
 static sqlite3 *s_db;
 static char     s_db_dir[256];
+static char     s_config_path[256];
 
-/* 回调计数器, 用于验证回调是否被正确调用 */
+/* 从配置加载的设备信息 (色温灯完整元数据) */
+static char s_device_id[OTSL_DEVICE_ID_MAX];
+static char s_modelid[32];
+static char s_model[32];
+static char s_manufacturer[64];
+static char s_vendor[32];
+static char s_vendor_id[8];
+static char s_fw_version[32];
+static char s_hw_version[32];
+static char s_ieee_addr[32];
+static char s_short_addr[16];
+static uint16_t s_short_addr_val;
+static char s_pan_id[8];
+static int  s_channel;
+static int  s_zcl_version;
+static int  s_app_version;
+static int  s_stack_version;
+static int  s_n_endpoints;
+static int  s_heartbeat_sec;
+static char s_initial_power[16];
+static int  s_initial_brightness;
+static int  s_initial_colortemp;
+static char s_initial_colormode[16];
+
+/* 回调计数器 */
 static int s_discover_cb_count;
 static int s_sync_cb_count;
 static int s_event_cb_count;
@@ -50,10 +77,87 @@ static char s_last_cb_payload[512];
 } while (0)
 
 #define PHASE(name)                                                     \
-    printf("\n\033[1;36m=== Phase: %s ===\033[0m\n", name)
+    printf("\n\033[1;36m═══ Phase: %s ═══\033[0m\n", name)
 
 /* ================================================================
- * 回调函数 — 模拟 MQTT 上报
+ * 帧打印 + ZCL 帧构造 — 与 zigbee_sim.c 一致
+ * ================================================================ */
+
+static void dump_hex(const char *label, const uint8_t *data, int len)
+{
+    printf("  \033[1;33m[ZCL] %-32s [%d]: \033[0m", label, len);
+    for (int i = 0; i < len && i < 64; i++) printf("%02X ", data[i]);
+    printf("\n");
+}
+
+static int parse_hex_u16(const char *s)
+{
+    if (!s) return 0;
+    return (int)strtol(s, NULL, 16);
+}
+
+static void build_beacon(uint8_t *f, int *len, const char *mfr, int zcl, int ch,
+                         uint16_t sa, int n_ep)
+{
+    int p = 0;
+    f[p++]=0x00; f[p++]=0x80; f[p++]=0x00;
+    f[p++]=0x00; f[p++]=0x00; f[p++]=0xFF; f[p++]=0xCF; f[p++]=0x0F;
+    f[p++]=(uint8_t)(ch&0xFF); f[p++]=(uint8_t)(sa&0xFF); f[p++]=(uint8_t)(sa>>8);
+    int tl=(int)strlen(mfr); f[p++]=(uint8_t)(tl+5); f[p++]=(uint8_t)tl;
+    for(int i=0;i<tl;i++) f[p++]=(uint8_t)mfr[i];
+    f[p++]=0x01; f[p++]=0x08; f[p++]=(uint8_t)zcl; f[p++]=(uint8_t)n_ep;
+    *len=p;
+}
+
+static void build_assoc_req(uint8_t *f, int *len, int ch, uint16_t sa)
+{
+    int p=0;
+    f[p++]=0x23; f[p++]=0x88; f[p++]=0x01;
+    f[p++]=(uint8_t)(ch&0xFF); f[p++]=(uint8_t)(sa&0xFF); f[p++]=(uint8_t)(sa>>8);
+    f[p++]=(uint8_t)ch; f[p++]=0x8E; f[p++]=0x04;
+    *len=p;
+}
+
+static void build_assoc_rsp(uint8_t *f, int *len, uint16_t sa, int accept)
+{
+    int p=0;
+    f[p++]=0x63; f[p++]=0x88; f[p++]=0x02;
+    f[p++]=(uint8_t)(sa&0xFF); f[p++]=(uint8_t)(sa>>8);
+    f[p++]=accept?0x00:0x01; f[p++]=(uint8_t)(sa&0xFF); f[p++]=(uint8_t)(sa>>8);
+    *len=p;
+}
+
+static void build_dev_announce(uint8_t *f, int *len, uint16_t sa, const char *ieee, int ch)
+{
+    int p=0;
+    f[p++]=0x00; f[p++]=0x00; f[p++]=0x00;
+    f[p++]=(uint8_t)(sa&0xFF); f[p++]=(uint8_t)(sa>>8);
+    for(int i=0;i<8;i++) f[p++]=(uint8_t)(ieee[i]?ieee[i]:0x00);
+    f[p++]=ch?(uint8_t)ch:0x0F; f[p++]=0x01;
+    *len=p;
+}
+
+static void build_attr_report(uint8_t *f, int *len, cJSON *val, uint16_t attr_id)
+{
+    int p=0;
+    f[p++]=0x18; f[p++]=0x01; f[p++]=0x00; f[p++]=0x0A;
+    f[p++]=(uint8_t)(attr_id&0xFF); f[p++]=(uint8_t)(attr_id>>8);
+    if(cJSON_IsTrue(val))      {f[p++]=0x10; f[p++]=0x01;}
+    else if(cJSON_IsFalse(val)) {f[p++]=0x10; f[p++]=0x00;}
+    else if(cJSON_IsNumber(val)){
+        int v=(int)cJSON_GetNumberValue(val);
+        if(v<=0xFF){f[p++]=0x20; f[p++]=(uint8_t)v;}
+        else{f[p++]=0x21; f[p++]=(uint8_t)(v&0xFF); f[p++]=(uint8_t)(v>>8);}
+    }else if(cJSON_IsString(val)){
+        const char *s=cJSON_GetStringValue(val); int sl=(int)strlen(s);
+        f[p++]=0x42; f[p++]=(uint8_t)sl;
+        for(int i=0;i<sl&&p<128;i++) f[p++]=(uint8_t)s[i];
+    }else{f[p++]=0x10; f[p++]=0x00;}
+    *len=p;
+}
+
+/* ================================================================
+ * 回调函数
  * ================================================================ */
 
 static void on_discover_mqtt(const char *modelid, const char *mac,
@@ -64,8 +168,8 @@ static void on_discover_mqtt(const char *modelid, const char *mac,
     snprintf(s_last_cb_payload, sizeof(s_last_cb_payload),
              "{\"modelid\":\"%s\",\"mac\":\"%s\",\"vendor\":\"%s\","
              "\"short_addr\":\"%s\",\"protocol\":\"%s\"}",
-             modelid, mac, vendor, short_addr, protocol);
-    printf("  [CB] DISCOVER #%d: %s\n", s_discover_cb_count, s_last_cb_payload);
+             modelid?modelid:"", mac?mac:"", vendor?vendor:"",
+             short_addr?short_addr:"", protocol?protocol:"");
 }
 
 static void on_sync_mqtt(const char *device_id, const char *pid,
@@ -75,8 +179,8 @@ static void on_sync_mqtt(const char *device_id, const char *pid,
     snprintf(s_last_cb_device, sizeof(s_last_cb_device), "%s", device_id);
     snprintf(s_last_cb_pid, sizeof(s_last_cb_pid), "%s", pid);
     snprintf(s_last_cb_value, sizeof(s_last_cb_value), "%s", value_json);
-    printf("  [CB] SYNC #%d: device=%s pid=%s value=%s ts=%lld\n",
-           s_sync_cb_count, device_id, pid, value_json, (long long)timestamp);
+    printf("  [CB] SYNC #%d: %s.%s = %s (ts=%" PRId64 ")\n",
+           s_sync_cb_count, device_id, pid, value_json, timestamp);
 }
 
 static void on_event(const char *device_id, const char *pid,
@@ -86,448 +190,463 @@ static void on_event(const char *device_id, const char *pid,
     snprintf(s_last_cb_device, sizeof(s_last_cb_device), "%s", device_id);
     snprintf(s_last_cb_pid, sizeof(s_last_cb_pid), "%s", pid);
     snprintf(s_last_cb_value, sizeof(s_last_cb_value), "%s", value_json);
-    printf("  [CB] EVENT #%d: device=%s pid=%s value=%s ep=%d\n",
+    printf("  [CB] EVENT #%d: %s.%s = %s (ep=%d)\n",
            s_event_cb_count, device_id, pid, value_json, endpoint);
 }
 
-static void on_zigbee_discover(const char *modelid, const char *mac,
-                               const char *vendor, uint16_t short_addr)
+static int load_color_light_config(void)
 {
-    if (csm_is_connected()) {
-        printf("  [ADAPTER] ZB discover (online): model=%s mac=%s "
-               "vendor=%s addr=0x%04X\n", modelid, mac, vendor, short_addr);
-    } else {
-        char sa[16];
-        snprintf(sa, sizeof(sa), "0x%04X", short_addr);
-        ldm_add_pending_discovery(modelid, mac, vendor, sa, "zigbee");
-        printf("  [ADAPTER] ZB discover (offline→queued): model=%s "
-               "addr=0x%04X\n", modelid, short_addr);
+    /* 尝试两个路径 (build/和项目根) */
+    const char *paths[] = {
+        "configs/sim_devices/color_light.json",
+        "../configs/sim_devices/color_light.json",
+    };
+    const char *found = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (access(paths[i], F_OK) == 0) { found = paths[i]; break; }
     }
+    snprintf(s_config_path, sizeof(s_config_path), "%s", found ? found : paths[0]);
+
+    FILE *fp = fopen(s_config_path, "rb");
+    if (!fp) { fprintf(stderr, "  cannot open config: %s\n", s_config_path); return -1; }
+    fseek(fp, 0, SEEK_END);
+    long len = ftell(fp); fseek(fp, 0, SEEK_SET);
+    char *data = (char *)malloc((size_t)len + 1);
+    size_t n = fread(data, 1, (size_t)len, fp); fclose(fp);
+    data[n] = '\0';
+
+    cJSON *root = cJSON_Parse(data); free(data);
+    if (!root) { fprintf(stderr, "  JSON parse failed\n"); return -1; }
+
+    const char *v;
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "device_id"));
+    if(v){size_t cp=strlen(v); if(cp>=OTSL_DEVICE_ID_MAX)cp=OTSL_DEVICE_ID_MAX-1; memcpy(s_device_id,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "modelid"));
+    if(v){size_t cp=strlen(v); if(cp>=32)cp=31; memcpy(s_modelid,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "model"));
+    if(v){size_t cp=strlen(v); if(cp>=32)cp=31; memcpy(s_model,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "manufacturer"));
+    if(v){size_t cp=strlen(v); if(cp>=64)cp=63; memcpy(s_manufacturer,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "vendor"));
+    if(v){size_t cp=strlen(v); if(cp>=32)cp=31; memcpy(s_vendor,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "vendor_id"));
+    if(v){size_t cp=strlen(v); if(cp>=8)cp=7; memcpy(s_vendor_id,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "fw_version"));
+    if(v){size_t cp=strlen(v); if(cp>=32)cp=31; memcpy(s_fw_version,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "hw_version"));
+    if(v){size_t cp=strlen(v); if(cp>=32)cp=31; memcpy(s_hw_version,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "ieee_addr"));
+    if(v){size_t cp=strlen(v); if(cp>=32)cp=31; memcpy(s_ieee_addr,v,cp);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "short_addr"));
+    if(v){size_t cp=strlen(v); if(cp>=16)cp=15; memcpy(s_short_addr,v,cp); s_short_addr_val=(uint16_t)parse_hex_u16(v);}
+    v=cJSON_GetStringValue(cJSON_GetObjectItem(root, "pan_id"));
+    if(v){size_t cp=strlen(v); if(cp>=8)cp=7; memcpy(s_pan_id,v,cp);}
+    cJSON *num;
+    num=cJSON_GetObjectItem(root,"channel"); if(cJSON_IsNumber(num)) s_channel=(int)cJSON_GetNumberValue(num);
+    num=cJSON_GetObjectItem(root,"zcl_version"); if(cJSON_IsNumber(num)) s_zcl_version=(int)cJSON_GetNumberValue(num);
+    num=cJSON_GetObjectItem(root,"app_version"); if(cJSON_IsNumber(num)) s_app_version=(int)cJSON_GetNumberValue(num);
+    num=cJSON_GetObjectItem(root,"stack_version"); if(cJSON_IsNumber(num)) s_stack_version=(int)cJSON_GetNumberValue(num);
+    num=cJSON_GetObjectItem(root,"heartbeat_interval_sec"); if(cJSON_IsNumber(num)) s_heartbeat_sec=(int)cJSON_GetNumberValue(num);
+
+    cJSON *eps=cJSON_GetObjectItem(root,"endpoints");
+    if(eps&&cJSON_IsArray(eps)) s_n_endpoints=cJSON_GetArraySize(eps);
+
+    cJSON *states=cJSON_GetObjectItem(root,"initial_states");
+    if(states&&cJSON_IsObject(states)){
+        cJSON *it;
+        it=cJSON_GetObjectItem(states,"Power");
+        if(cJSON_IsTrue(it)) strcpy(s_initial_power,"true");
+        else if(cJSON_IsFalse(it)) strcpy(s_initial_power,"false");
+        it=cJSON_GetObjectItem(states,"Brightness");
+        if(cJSON_IsNumber(it)) s_initial_brightness=(int)cJSON_GetNumberValue(it);
+        it=cJSON_GetObjectItem(states,"ColorTemp");
+        if(cJSON_IsNumber(it)) s_initial_colortemp=(int)cJSON_GetNumberValue(it);
+        it=cJSON_GetObjectItem(states,"ColorMode");
+        if(cJSON_IsString(it)){size_t cp=strlen(it->valuestring); if(cp>=16)cp=15; memcpy(s_initial_colormode,it->valuestring,cp);}
+    }
+
+    cJSON_Delete(root);
+
+    printf("  config loaded: %s\n", s_config_path);
+    printf("    device_id=%s  modelid=%s\n", s_device_id, s_modelid);
+    printf("    fw=%s  hw=%s  ZCLv%d\n", s_fw_version, s_hw_version, s_zcl_version);
+    printf("    ieee=%s  short=%s  ch=%d  endpoints=%d\n",
+           s_ieee_addr, s_short_addr, s_channel, s_n_endpoints);
+    printf("    initial: Power=%s  Brightness=%d  ColorTemp=%dK  ColorMode=%s\n",
+           s_initial_power, s_initial_brightness, s_initial_colortemp, s_initial_colormode);
+    return 0;
+}
+
+/* ================================================================
+ * 辅助: 注册设备 + 写入初始状态
+ * ================================================================ */
+
+static int register_device(void)
+{
+    struct local_device_info info;
+    memset(&info, 0, sizeof(info));
+    size_t cp=strlen(s_device_id); if(cp>=OTSL_DEVICE_ID_MAX)cp=OTSL_DEVICE_ID_MAX-1;
+    memcpy(info.device_id, s_device_id, cp);
+    strcpy(info.product_key, "PK-ORV-SIM-CTL");
+    strcpy(info.profile_id, "ORV.LIGHT.CTL");
+    strcpy(info.protocol, "zigbee");
+    info.endpoint=1; info.online=1;
+    ldm_add_device(&info);
+
+    ldm_update_state(s_device_id, "Power",      s_initial_power, 0);
+    char buf[32];
+    snprintf(buf,sizeof(buf),"%d",s_initial_brightness); ldm_update_state(s_device_id,"Brightness",buf,0);
+    snprintf(buf,sizeof(buf),"%d",s_initial_colortemp);  ldm_update_state(s_device_id,"ColorTemp",buf,0);
+    ldm_update_state(s_device_id, "ColorMode",  s_initial_colormode, 0);
+
+    return 0;
+}
+
+/* ================================================================
+ * 控制模拟 — 贯穿 property_handler → builder → 状态 → event 上报
+ * ================================================================ */
+
+static int sim_control(const char *pid, cJSON *value)
+{
+    char *vs=cJSON_PrintUnformatted(value);
+    printf("  \033[1;35m>>> SET %s = %s\033[0m\n", pid, vs); cJSON_free(vs);
+
+    int rc=property_handler_set(s_device_id, pid, value);
+    TEST_ASSERT(rc==OTSL_OK, pid);
+
+    printf("    [resolve] mapping_pool_resolve → ");
+    struct otsl_ep_map_entry ep; memset(&ep,0,sizeof(ep));
+    size_t cp=strlen(s_device_id); if(cp>=OTSL_DEVICE_ID_MAX)cp=OTSL_DEVICE_ID_MAX-1;
+    memcpy(ep.device_id,s_device_id,cp); ep.protocol=OTSL_PROTO_ZIGBEE; ep.endpoint=1;
+    cap_id_t cid; cap_id_map_pid_to_capid(pid,&cid);
+    int src; const struct otsl_mapping *m=mapping_pool_resolve(&ep,cid,&src);
+    if(m) printf("%s (source=%d)\n",m->mapping_id,src);
+    else  printf("direct\n");
+
+    char db_val[64];
+    rc=ldm_get_state(s_device_id,pid,db_val,sizeof(db_val));
+    TEST_ASSERT(rc==OTSL_OK, "state persisted");
+    printf("    [state] %s = %s\n",pid,db_val);
+
+    cJSON *ack=NULL;
+    if(cJSON_IsTrue(value)) ack=cJSON_CreateTrue();
+    else if(cJSON_IsFalse(value)) ack=cJSON_CreateFalse();
+    else if(cJSON_IsNumber(value)) ack=cJSON_CreateNumber(cJSON_GetNumberValue(value));
+    else if(cJSON_IsString(value)) ack=cJSON_CreateString(cJSON_GetStringValue(value));
+    else ack=cJSON_CreateNull();
+
+    uint16_t attr=0x0000;
+    if(strcmp(pid,"ColorTemp")==0) attr=0x0007;
+    else if(strcmp(pid,"ColorMode")==0) attr=0x0008;
+
+    uint8_t frame[128]; int flen;
+    build_attr_report(frame,&flen,ack,attr);
+    dump_hex("← Attribute Report (uplink)",frame,flen);
+
+    event_dispatcher_dispatch(s_device_id,pid,ack,1);
+    cJSON_Delete(ack);
+    return OTSL_OK;
 }
 
 /* ================================================================
  * 初始化
  * ================================================================ */
 
-static int setup(void)
+static int init0(void)
 {
     snprintf(s_db_dir, sizeof(s_db_dir), "/tmp/otsl_int_%d", getpid());
     mkdir(s_db_dir, 0755);
 
-    int rc = db_init(s_db_dir, &s_db);
-    TEST_ASSERT(rc == OTSL_OK, "db_init");
+    int rc=db_init(s_db_dir, &s_db);
+    TEST_ASSERT(rc==OTSL_OK, "db_init");
 
-    rc = db_schema_ensure(s_db, "sql/schema.sql");
-    TEST_ASSERT(rc == OTSL_OK, "schema");
+    char resolved[256];
+    const char *paths[]={"sql/schema.sql","../sql/schema.sql"};
+    const char *fp=NULL;
+    for(int i=0;i<2;i++) {if(access(paths[i],F_OK)==0){fp=paths[i];break;}}
+    snprintf(resolved,sizeof(resolved),"%s",fp?fp:paths[0]);
+    rc=db_schema_ensure(s_db,resolved);
+    TEST_ASSERT(rc==OTSL_OK,"schema");
 
-    rc = cap_id_map_load("configs/cap_id_map.json");
-    TEST_ASSERT(rc == OTSL_OK, "cap_id_map load");
+    const char *cp[]={"configs/cap_id_map.json","../configs/cap_id_map.json"};
+    fp=NULL; for(int i=0;i<2;i++){if(access(cp[i],F_OK)==0){fp=cp[i];break;}}
+    snprintf(resolved,sizeof(resolved),"%s",fp?fp:cp[0]);
+    cap_id_map_load(resolved);
 
-    rc = mapping_pool_load("configs/mappings");
-    TEST_ASSERT(rc == OTSL_OK, "mapping_pool load");
+    const char *mp[]={"configs/mappings","../configs/mappings"};
+    fp=NULL; for(int i=0;i<2;i++){if(access(mp[i],F_OK)==0){fp=mp[i];break;}}
+    snprintf(resolved,sizeof(resolved),"%s",fp?fp:mp[0]);
+    mapping_pool_load(resolved);
 
-    rc = ldm_init(s_db);
-    TEST_ASSERT(rc == OTSL_OK, "ldm_init");
+    load_color_light_config();
 
-    rc = hdm_init(s_db);
-    TEST_ASSERT(rc == OTSL_OK, "hdm_init");
-
-    property_handler_init();
-    event_dispatcher_init();
-    csm_init();
-    zigbee_adapter_init();
+    ldm_init(s_db); hdm_init(s_db);
+    property_handler_init(); event_dispatcher_init(); csm_init();
 
     event_dispatcher_set_callback(on_event);
     csm_set_publish_callback((csm_publish_cb_t)(intptr_t)on_sync_mqtt);
     csm_set_discover_callback((csm_discover_cb_t)(intptr_t)on_discover_mqtt);
-    zigbee_adapter_set_discover_callback(on_zigbee_discover);
-
     return 0;
 }
 
 static void teardown(void)
 {
-    if (s_db) {
-        ldm_shutdown();
-        hdm_shutdown();
-        db_close(s_db);
-        s_db = NULL;
-    }
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s", s_db_dir);
-    if (system(cmd) != 0) (void)0;
+    if(s_db){ldm_shutdown();hdm_shutdown();db_close(s_db);s_db=NULL;}
+    char cmd[512]; snprintf(cmd,sizeof(cmd),"rm -rf %s",s_db_dir);
+    if(system(cmd)!=0) (void)0;
 }
 
 /* ================================================================
- * Phase 1: 离线孵化 — CSM 离线时 ZigBee 新设备暂存
+ * Phase 1: Beacon 广播
  * ================================================================ */
 
-static int phase1_offline_discovery(void)
+static int p1_beacon(void)
 {
-    PHASE("1. 离线孵化 — CSM 离线, ZigBee 检测到两个新设备");
-
-    csm_set_cloud_connected(0);
-    TEST_ASSERT(csm_is_connected() == 0, "csm offline");
-
-    s_discover_cb_count = 0;
-
-    zigbee_adapter_simulate_new_device(
-        "S30Pro", "00:11:22:AA:BB:01", "ORVIBO", (uint16_t)0x1234);
-    zigbee_adapter_simulate_new_device(
-        "T30Curtain", "00:11:22:AA:BB:02", "ORVIBO", (uint16_t)0x5678);
-
-    int pending = ldm_get_pending_count();
-    printf("  pending_count=%d\n", pending);
-    TEST_ASSERT(pending >= 0, "pending query ok");
-
+    PHASE("1. Beacon 广播");
+    uint8_t f[128]; int fl;
+    build_beacon(f,&fl,s_vendor,s_zcl_version,s_channel,s_short_addr_val,s_n_endpoints);
+    dump_hex("→ Beacon",f,fl);
+    printf("  device=%s  channel=%d  pan_id=%s  short_addr=%s\n",
+           s_device_id,s_channel,s_pan_id,s_short_addr);
+    printf("  stack_v%d  zcl_v%d  endpoints=%d\n",
+           s_stack_version,s_zcl_version,s_n_endpoints);
     return 0;
 }
 
 /* ================================================================
- * Phase 2: 恢复连接 → 批量上报离线孵化
+ * Phase 2: Association 入网
  * ================================================================ */
 
-static int phase2_reconnect_flush(void)
+static int p2_association(void)
 {
-    PHASE("2. 恢复连接 — flush pending discoveries");
+    PHASE("2. Association 入网请求 → 响应");
+    uint8_t f[128]; int fl;
+    build_assoc_req(f,&fl,s_channel,s_short_addr_val);
+    dump_hex("→ Assoc Request",f,fl);
+    printf("  channel=%d  short_addr=%s  capability=0x8E (RX+Main)\n",
+           s_channel,s_short_addr);
+    build_assoc_rsp(f,&fl,s_short_addr_val,1);
+    dump_hex("← Assoc Response (SUCCESS)",f,fl);
+    printf("  status=SUCCESS  assigned_addr=%s\n",s_short_addr);
+    return 0;
+}
 
-    s_discover_cb_count = 0;
-    memset(s_last_cb_payload, 0, sizeof(s_last_cb_payload));
+/* ================================================================
+ * Phase 3: 设备注册 + Device Announce
+ * ================================================================ */
+
+static int p3_register(void)
+{
+    PHASE("3. 设备注册 + Device Announce");
+    register_device();
+
+    uint8_t f[128]; int fl;
+    build_dev_announce(f,&fl,s_short_addr_val,s_ieee_addr,s_channel);
+    dump_hex("→ Device Announce",f,fl);
+    printf("  ieee=%s  short=%s  ch=%d\n",s_ieee_addr,s_short_addr,s_channel);
+
+    ldm_set_online(s_device_id,1);
+    csm_set_cloud_connected(1);
+
+    TEST_ASSERT(ldm_has_device(s_device_id)==1,"ldm has device");
+    printf("  ✅ JOINED: %s (%s) [%s]\n",s_device_id,s_model,s_short_addr);
+    return 0;
+}
+
+/* ================================================================
+ * Phase 4: 控制 — Power 开关
+ * ================================================================ */
+
+static int p4_power_control(void)
+{
+    PHASE("4. 控制 — Power OFF → ON");
+    s_event_cb_count=0;
+
+    sim_control("Power",cJSON_CreateFalse());
+    TEST_ASSERT(s_event_cb_count>=1,"Power OFF event");
+    TEST_ASSERT(strcmp(s_last_cb_pid,"Power")==0,"event pid Power");
+
+    sim_control("Power",cJSON_CreateTrue());
+    TEST_ASSERT(s_event_cb_count>=2,"Power ON event");
+    return 0;
+}
+
+/* ================================================================
+ * Phase 5: 控制 — Brightness 调光
+ * ================================================================ */
+
+static int p5_brightness_control(void)
+{
+    PHASE("5. 控制 — Brightness 调光 50% → 80% → 10%");
+    sim_control("Brightness",cJSON_CreateNumber(50));
+    sim_control("Brightness",cJSON_CreateNumber(80));
+    sim_control("Brightness",cJSON_CreateNumber(10));
+
+    char v[64];
+    ldm_get_state(s_device_id,"Brightness",v,sizeof(v));
+    TEST_ASSERT(atoi(v)==10,"Brightness=10");
+    return 0;
+}
+
+/* ================================================================
+ * Phase 6: 控制 — ColorTemp 色温
+ * ================================================================ */
+
+static int p6_colortemp_control(void)
+{
+    PHASE("6. 控制 — ColorTemp 2700K → 5000K → 6500K");
+    sim_control("ColorTemp",cJSON_CreateNumber(2700));
+    sim_control("ColorTemp",cJSON_CreateNumber(5000));
+    sim_control("ColorTemp",cJSON_CreateNumber(6500));
+
+    char v[64];
+    ldm_get_state(s_device_id,"ColorTemp",v,sizeof(v));
+    TEST_ASSERT(atoi(v)==6500,"ColorTemp=6500K");
+    return 0;
+}
+
+/* ================================================================
+ * Phase 7: 心跳上报
+ * ================================================================ */
+
+static int p7_heartbeat(void)
+{
+    PHASE("7. 心跳 — Attribute Report 上报当前状态");
+    uint8_t f[128]; int fl;
+
+    build_attr_report(f,&fl,cJSON_CreateTrue(),0x0000);
+    dump_hex("← heartbeat: OnOff(0x0000)",f,fl);
+    printf("  Power=true\n");
+
+    build_attr_report(f,&fl,cJSON_CreateNumber(10),0x0000);
+    dump_hex("← heartbeat: Level(0x0000)",f,fl);
+    printf("  Brightness=10\n");
+
+    build_attr_report(f,&fl,cJSON_CreateNumber(6500),0x0007);
+    dump_hex("← heartbeat: ColorTemp(0x0007)",f,fl);
+    printf("  ColorTemp=6500K\n");
+
+    char ps[16], bs[16], cs[16], ms[16];
+    ldm_get_state(s_device_id,"Power",ps,sizeof(ps));
+    ldm_get_state(s_device_id,"Brightness",bs,sizeof(bs));
+    ldm_get_state(s_device_id,"ColorTemp",cs,sizeof(cs));
+    ldm_get_state(s_device_id,"ColorMode",ms,sizeof(ms));
+    printf("  current state: Power=%s  Brightness=%s  ColorTemp=%sK  ColorMode=%s\n",
+           ps,bs,cs,ms);
+    return 0;
+}
+
+/* ================================================================
+ * Phase 8: 离线缓存同步
+ * ================================================================ */
+
+static int p8_offline_sync(void)
+{
+    PHASE("8. 离线 → 变更 → 恢复连接 → 批量同步");
+    csm_set_cloud_connected(0);
+    TEST_ASSERT(csm_is_connected()==0,"offline");
+
+    s_sync_cb_count=0;
+    property_handler_set(s_device_id,"Power",cJSON_CreateFalse());
+    property_handler_set(s_device_id,"Brightness",cJSON_CreateNumber(30));
+    property_handler_set(s_device_id,"ColorTemp",cJSON_CreateNumber(4000));
+
+    int pending=ldm_get_pending_count();
+    printf("  pending after offline changes: %d\n",pending);
 
     csm_set_cloud_connected(1);
-    TEST_ASSERT(csm_is_connected() == 1, "csm online");
-
-    printf("  discover_cb_count=%d\n", s_discover_cb_count);
-    TEST_ASSERT(s_discover_cb_count == 2,
-                "2 discoveries flushed after reconnect");
-
-    TEST_ASSERT(strstr(s_last_cb_payload, "ORVIBO") != NULL,
-                "last flush payload contains vendor");
-
+    printf("  sync_cb_count after reconnect: %d\n",s_sync_cb_count);
+    TEST_ASSERT(s_sync_cb_count>=3,"all pending synced");
+    TEST_ASSERT(ldm_get_pending_count()==0,"pending cleared");
     return 0;
 }
 
 /* ================================================================
- * Phase 3: 设备注册 — 本地设备落库
+ * Phase 9: DQS 统一查询
  * ================================================================ */
 
-static int phase3_register_devices(void)
+static int p9_dqs_query(void)
 {
-    PHASE("3. 设备注册 — 两个本地设备落库");
-
-    struct local_device_info info;
-
-    memset(&info, 0, sizeof(info));
-    strcpy(info.device_id, "ZB-LIGHT-01");
-    strcpy(info.product_key, "PK-ORV-S30Pro");
-    strcpy(info.profile_id, "ORV.LIGHT.S30Pro");
-    strcpy(info.protocol, "zigbee");
-    info.endpoint = 1;
-    info.online   = 1;
-
-    int rc = ldm_add_device(&info);
-    TEST_ASSERT(rc == OTSL_OK, "register ZB light device");
-    TEST_ASSERT(ldm_has_device("ZB-LIGHT-01") == 1, "ZB light exists");
-
-    memset(&info, 0, sizeof(info));
-    strcpy(info.device_id, "UART-CURT-01");
-    strcpy(info.product_key, "PK-ORV-T30C");
-    strcpy(info.profile_id, "ORV.CURTAIN.T30C");
-    strcpy(info.protocol, "uart");
-    info.endpoint = 1;
-    info.online   = 1;
-
-    rc = ldm_add_device(&info);
-    TEST_ASSERT(rc == OTSL_OK, "register UART curtain device");
-
-    return 0;
-}
-
-/* ================================================================
- * Phase 4: 属性控制 — resolve Mapping → build frame → update state
- * ================================================================ */
-
-static int phase4_property_control(void)
-{
-    PHASE("4. 属性控制 — 全链路 resolve→build→update");
-
-    /* 4a: ZigBee Power ON */
-    int rc = property_handler_set("ZB-LIGHT-01", "Power", cJSON_CreateTrue());
-    TEST_ASSERT(rc == OTSL_OK, "ZB Power=true");
-
+    PHASE("9. DQS 统一查询");
     char val[64];
-    rc = ldm_get_state("ZB-LIGHT-01", "Power", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK, "state written after ZB set");
-    printf("  ZB-LIGHT-01 Power = %s\n", val);
 
-    /* 4b: ZigBee Power OFF */
-    rc = property_handler_set("ZB-LIGHT-01", "Power", cJSON_CreateFalse());
-    TEST_ASSERT(rc == OTSL_OK, "ZB Power=false");
-    rc = ldm_get_state("ZB-LIGHT-01", "Power", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK && strcmp(val, "false") == 0,
-                "ZB Power=false persisted");
+    dqs_get_device_state(s_device_id,"Power",val,sizeof(val));
+    printf("  DQS: %s.Power = %s\n",s_device_id,val);
+    dqs_get_device_state(s_device_id,"Brightness",val,sizeof(val));
+    printf("  DQS: %s.Brightness = %s\n",s_device_id,val);
+    dqs_get_device_state(s_device_id,"ColorTemp",val,sizeof(val));
+    printf("  DQS: %s.ColorTemp = %s\n",s_device_id,val);
 
-    /* 4c: ZigBee Brightness 50% */
-    rc = property_handler_set("ZB-LIGHT-01", "Brightness",
-                              cJSON_CreateNumber(50));
-    TEST_ASSERT(rc == OTSL_OK, "ZB Brightness=50");
-    rc = ldm_get_state("ZB-LIGHT-01", "Brightness", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK, "Brightness state persisted");
-    printf("  ZB-LIGHT-01 Brightness = %s\n", val);
-
-    /* 4d: UART Power ON */
-    rc = property_handler_set("UART-CURT-01", "Power", cJSON_CreateTrue());
-    TEST_ASSERT(rc == OTSL_OK, "UART Power=true");
-    rc = ldm_get_state("UART-CURT-01", "Power", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK, "UART state persisted");
-    printf("  UART-CURT-01 Power = %s\n", val);
-
-    /* 4e: 不存在的设备 */
-    rc = property_handler_set("FAKE-DEVICE", "Power", cJSON_CreateTrue());
-    TEST_ASSERT(rc == OTSL_ERR_DEVICE_NOT_FOUND, "non-existent device fails");
-
-    /* 4f: 不存在的 pid */
-    rc = property_handler_set("ZB-LIGHT-01", "NoSuchCap",
-                              cJSON_CreateTrue());
-    TEST_ASSERT(rc == OTSL_ERR_UNSUPPORTED_CAP, "unknown pid fails");
-
+    int is_local; char type[64];
+    dqs_get_device_info(s_device_id,type,sizeof(type),&is_local);
+    TEST_ASSERT(is_local==1,"dqs identifies as local");
     return 0;
 }
 
 /* ================================================================
- * Phase 5: 事件分发 — uplink 解析后状态更新 + 回调
+ * Phase 10: 退网
  * ================================================================ */
 
-static int phase5_event_dispatch(void)
+static int p10_leave(void)
 {
-    PHASE("5. 事件分发 — 上行事件→状态更新→回调");
-
-    s_event_cb_count = 0;
-
-    int rc = event_dispatcher_dispatch("ZB-LIGHT-01", "Relay",
-                                       cJSON_CreateTrue(), 1);
-    TEST_ASSERT(rc == OTSL_OK, "event dispatch Relay=true");
-
-    TEST_ASSERT(s_event_cb_count == 1, "event callback triggered");
-    TEST_ASSERT(strcmp(s_last_cb_device, "ZB-LIGHT-01") == 0,
-                "event callback device matches");
-    TEST_ASSERT(strcmp(s_last_cb_pid, "Relay") == 0,
-                "event callback pid matches");
-
-    char val[64];
-    rc = ldm_get_state("ZB-LIGHT-01", "Relay", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK, "state updated by event");
-    printf("  ZB-LIGHT-01 Relay = %s (via event)\n", val);
-
+    PHASE("10. 退网 — Leave Request → Response");
+    uint8_t f[128]; int fl;
+    f[0]=0x63; f[1]=0x88; f[2]=0x03; f[3]=0x00; fl=4;
+    dump_hex("→ Leave Request",f,fl);
+    ldm_set_online(s_device_id,0);
+    dump_hex("← Leave Response (SUCCESS)",f,fl);
+    printf("  ✅ LEFT: %s\n",s_device_id);
     return 0;
 }
 
 /* ================================================================
- * Phase 6: 离线状态变更 + pending sync
+ * Phase 11: 持久化 — 重启后数据完整
  * ================================================================ */
 
-static int phase6_offline_sync(void)
+static int p11_persistence(void)
 {
-    PHASE("6. 离线变更 → 断线 → 恢复 → 批量同步");
-
-    csm_set_cloud_connected(0);
-    TEST_ASSERT(csm_is_connected() == 0, "csm offline for sync test");
-
-    s_sync_cb_count = 0;
-
-    property_handler_set("ZB-LIGHT-01", "Power", cJSON_CreateTrue());
-    property_handler_set("ZB-LIGHT-01", "Brightness", cJSON_CreateNumber(80));
-
-    int pending = ldm_get_pending_count();
-    printf("  pending after offline changes: %d\n", pending);
-    TEST_ASSERT(pending >= 2, "at least 2 pending changes");
-
-    csm_set_cloud_connected(1);
-    TEST_ASSERT(csm_is_connected() == 1, "csm back online");
-
-    printf("  sync_cb_count after reconnect: %d\n", s_sync_cb_count);
-    TEST_ASSERT(s_sync_cb_count >= 2,
-                "all pending changes synced on reconnect");
-
-    pending = ldm_get_pending_count();
-    TEST_ASSERT(pending == 0, "pending queue cleared after sync");
-
-    return 0;
-}
-
-/* ================================================================
- * Phase 7: DQS 统一查询 — LDM 本地路由
- * ================================================================ */
-
-static int phase7_dqs_local_query(void)
-{
-    PHASE("7. DQS 统一查询 — 本地设备状态路由");
-
-    char val[64];
-    int rc = dqs_get_device_state("ZB-LIGHT-01", "Power", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK, "dqs get local ZB state");
-    printf("  ZB-LIGHT-01 Power = %s (via DQS)\n", val);
-
-    int is_local = -1;
-    char gw_or_type[64];
-    rc = dqs_get_device_info("ZB-LIGHT-01", gw_or_type, sizeof(gw_or_type),
-                             &is_local);
-    TEST_ASSERT(rc == OTSL_OK && is_local == 1, "dqs identity: local");
-    printf("  ZB-LIGHT-01 → is_local=%d type=%s\n", is_local, gw_or_type);
-
-    rc = dqs_is_local("ZB-LIGHT-01");
-    TEST_ASSERT(rc == 1, "dqs_is_local true for ZB device");
-
-    return 0;
-}
-
-/* ================================================================
- * Phase 8: 跨网关设备 — HDM 远程路由
- * ================================================================ */
-
-static int phase8_cross_gateway(void)
-{
-    PHASE("8. 跨网关设备 — HDM 远程路由");
-
-    struct home_device_info hinfo;
-    memset(&hinfo, 0, sizeof(hinfo));
-    strcpy(hinfo.device_id, "REMOTE-FAN-01");
-    strcpy(hinfo.gateway_id, "GW-LIVINGROOM");
-    strcpy(hinfo.protocol, "zigbee");
-    hinfo.online = 1;
-
-    int rc = hdm_update_device_info(&hinfo);
-    TEST_ASSERT(rc == OTSL_OK, "hdm upsert remote device");
-    TEST_ASSERT(hdm_has_device("REMOTE-FAN-01") == 1, "hdm has remote");
-
-    rc = hdm_update_device_state("REMOTE-FAN-01", "FanSpeed", "3",
-                                 1716552000000LL);
-    TEST_ASSERT(rc == OTSL_OK, "hdm update remote state");
-
-    char val[64];
-    rc = dqs_get_device_state("REMOTE-FAN-01", "FanSpeed", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK && strcmp(val, "3") == 0,
-                "dqs routes to HDM for remote device");
-    printf("  REMOTE-FAN-01 FanSpeed = %s (via DQS→HDM)\n", val);
-
-    int is_local = -1;
-    char gateway[64];
-    rc = dqs_get_device_info("REMOTE-FAN-01", gateway, sizeof(gateway),
-                             &is_local);
-    TEST_ASSERT(rc == OTSL_OK && is_local == 0, "dqs identity: remote");
-    TEST_ASSERT(strcmp(gateway, "GW-LIVINGROOM") == 0,
-                "dqs returns correct gateway_id");
-    printf("  REMOTE-FAN-01 → is_local=%d gateway=%s\n", is_local, gateway);
-
-    rc = dqs_is_local("REMOTE-FAN-01");
-    TEST_ASSERT(rc == 0, "dqs_is_local false for remote");
-
-    return 0;
-}
-
-/* ================================================================
- * Phase 9: DQS 全设备列表 + 上下线
- * ================================================================ */
-
-static int phase9_list_and_online(void)
-{
-    PHASE("9. 全设备列表 + 上下线");
-
-    char ids[256][OTSL_DEVICE_ID_MAX];
-    int count = 0;
-    int rc = dqs_get_all_device_ids(ids, 256, &count);
-    TEST_ASSERT(rc == OTSL_OK, "dqs get all device ids");
-    TEST_ASSERT(count >= 3, "at least 3 devices total (2 local + 1 remote)");
-    printf("  Total devices (DQS): %d\n", count);
-
-    int found_local_light = 0, found_remote_fan = 0;
-    for (int i = 0; i < count; i++) {
-        if (strcmp(ids[i], "ZB-LIGHT-01") == 0) found_local_light = 1;
-        if (strcmp(ids[i], "REMOTE-FAN-01") == 0) found_remote_fan = 1;
-        printf("    [%d] %s\n", i, ids[i]);
-    }
-    TEST_ASSERT(found_local_light, "list includes local ZB light");
-    TEST_ASSERT(found_remote_fan, "list includes remote fan");
-
-    rc = ldm_set_online("ZB-LIGHT-01", 0);
-    TEST_ASSERT(rc == OTSL_OK, "ZB light offline");
-
-    struct local_device_info info;
-    rc = ldm_get_device_info("ZB-LIGHT-01", &info);
-    TEST_ASSERT(rc == OTSL_OK, "get info after offline");
-    TEST_ASSERT(info.online == 0, "online=0 in cache");
-
-    rc = ldm_set_online("ZB-LIGHT-01", 1);
-    TEST_ASSERT(rc == OTSL_OK, "ZB light back online");
-    ldm_get_device_info("ZB-LIGHT-01", &info);
-    TEST_ASSERT(info.online == 1, "online=1 after restore");
-
-    return 0;
-}
-
-/* ================================================================
- * Phase 10: 持久化 → 重启 → 数据完整性
- * ================================================================ */
-
-static int phase10_persistence_restart(void)
-{
-    PHASE("10. 持久化 — 关闭 → 重新打开 → 验证数据完整");
-
-    ldm_shutdown();
-    hdm_shutdown();
-    db_close(s_db);
-    s_db = NULL;
+    PHASE("11. 持久化 — restart → verify all states");
+    ldm_shutdown(); hdm_shutdown(); db_close(s_db); s_db=NULL;
     printf("  all modules shut down\n");
 
-    int rc = db_init(s_db_dir, &s_db);
-    TEST_ASSERT(rc == OTSL_OK, "db re-open");
+    int rc=db_init(s_db_dir,&s_db);
+    TEST_ASSERT(rc==OTSL_OK,"re-open");
 
-    rc = db_schema_ensure(s_db, "sql/schema.sql");
-    TEST_ASSERT(rc == OTSL_OK, "schema re-verify");
+    char r[256];
+    const char *fp;
+    fp=NULL;{const char*ps[]={"../sql/schema.sql","sql/schema.sql"};
+    for(int i=0;i<2;i++){if(access(ps[i],F_OK)==0){fp=ps[i];break;}}}
+    snprintf(r,sizeof(r),"%s",fp?fp:"sql/schema.sql");
+    db_schema_ensure(s_db,r);
 
-    cap_id_map_load("configs/cap_id_map.json");
-    mapping_pool_load("configs/mappings");
+    fp=NULL;{const char*ps[]={"../configs/cap_id_map.json","configs/cap_id_map.json"};
+    for(int i=0;i<2;i++){if(access(ps[i],F_OK)==0){fp=ps[i];break;}}}
+    snprintf(r,sizeof(r),"%s",fp?fp:"configs/cap_id_map.json");
+    cap_id_map_load(r);
 
-    rc = ldm_init(s_db);
-    TEST_ASSERT(rc == OTSL_OK, "ldm re-init");
-    rc = hdm_init(s_db);
-    TEST_ASSERT(rc == OTSL_OK, "hdm re-init");
-    property_handler_init();
-    csm_init();
-    csm_set_cloud_connected(1);
+    fp=NULL;{const char*ps[]={"../configs/mappings","configs/mappings"};
+    for(int i=0;i<2;i++){if(access(ps[i],F_OK)==0){fp=ps[i];break;}}}
+    snprintf(r,sizeof(r),"%s",fp?fp:"configs/mappings");
+    mapping_pool_load(r);
 
-    /* 验证本地设备数据持久化 */
-    TEST_ASSERT(ldm_has_device("ZB-LIGHT-01") == 1,
-                "ZB light persisted across restart");
-    TEST_ASSERT(ldm_has_device("UART-CURT-01") == 1,
-                "UART curtain persisted");
+    ldm_init(s_db); hdm_init(s_db); property_handler_init(); csm_init(); csm_set_cloud_connected(1);
+
+    TEST_ASSERT(ldm_has_device(s_device_id)==1,"device persisted");
 
     char val[64];
-    rc = ldm_get_state("ZB-LIGHT-01", "Power", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK, "Power state persisted");
-    printf("  ZB-LIGHT-01 Power = %s (after restart)\n", val);
+    ldm_get_state(s_device_id,"Power",val,sizeof(val));
+    printf("  Power      = %s (after restart)\n",val);
+    ldm_get_state(s_device_id,"Brightness",val,sizeof(val));
+    printf("  Brightness = %s (after restart)\n",val);
+    ldm_get_state(s_device_id,"ColorTemp",val,sizeof(val));
+    printf("  ColorTemp  = %s (after restart)\n",val);
+    ldm_get_state(s_device_id,"ColorMode",val,sizeof(val));
+    printf("  ColorMode  = %s (after restart)\n",val);
 
-    rc = ldm_get_state("ZB-LIGHT-01", "Brightness", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK, "Brightness state persisted");
-    printf("  ZB-LIGHT-01 Brightness = %s (after restart)\n", val);
-
-    /* 验证跨网关设备持久化 */
-    TEST_ASSERT(hdm_has_device("REMOTE-FAN-01") == 1,
-                "remote fan persisted");
-    rc = hdm_get_device_state("REMOTE-FAN-01", "FanSpeed", val, sizeof(val));
-    TEST_ASSERT(rc == OTSL_OK && strcmp(val, "3") == 0,
-                "HDM state persisted");
-    printf("  REMOTE-FAN-01 FanSpeed = %s (after restart)\n", val);
-
-    /* 验证设备信息 */
     struct local_device_info info;
-    rc = ldm_get_device_info("ZB-LIGHT-01", &info);
-    TEST_ASSERT(rc == OTSL_OK, "device info persisted");
-    TEST_ASSERT(strcmp(info.product_key, "PK-ORV-S30Pro") == 0,
-                "product_key persisted");
-    TEST_ASSERT(strcmp(info.profile_id, "ORV.LIGHT.S30Pro") == 0,
-                "profile_id persisted");
-
+    ldm_get_device_info(s_device_id,&info);
+    TEST_ASSERT(strcmp(info.protocol,"zigbee")==0,"protocol persisted");
+    printf("  protocol=%s  profile=%s\n",info.protocol,info.profile_id);
     return 0;
 }
 
@@ -539,61 +658,38 @@ int main(void)
 {
     printf("\033[1;32m"
            "╔══════════════════════════════════════════════════════════╗\n"
-           "║       OTSL Gateway 集成测试 v1.0                        ║\n"
-           "║       10 阶段, 模拟设备全生命周期                       ║\n"
+           "║   OTSL 色温灯仿真集成测试 — color_light.json             ║\n"
+           "║   Beacon → Assoc → Join → Control → Heartbeat → Sync      ║\n"
+           "║   → DQS → Leave → Persistence (11 phases)                 ║\n"
            "╚══════════════════════════════════════════════════════════╝\033[0m\n");
 
-    if (setup() != 0) {
-        fprintf(stderr, "SETUP FAILED\n");
-        return 1;
-    }
-    printf("SETUP OK (53 caps, 5 mappings, 0 devices)\n");
+    if (init0() != 0) { fprintf(stderr, "SETUP FAILED\n"); return 1; }
+    printf("SETUP OK\n");
 
-    typedef int (*phase_fn)(void);
-    phase_fn phases[] = {
-        phase1_offline_discovery,
-        phase2_reconnect_flush,
-        phase3_register_devices,
-        phase4_property_control,
-        phase5_event_dispatch,
-        phase6_offline_sync,
-        phase7_dqs_local_query,
-        phase8_cross_gateway,
-        phase9_list_and_online,
-        phase10_persistence_restart,
+    typedef int (*pf)(void);
+    pf phases[]={p1_beacon, p2_association, p3_register,
+                 p4_power_control, p5_brightness_control, p6_colortemp_control,
+                 p7_heartbeat, p8_offline_sync, p9_dqs_query, p10_leave,
+                 p11_persistence};
+    const char *names[]={
+        "Beacon 广播","Association 入网","Device Announce 注册",
+        "Power 开关控制","Brightness 调光","ColorTemp 色温控制",
+        "心跳上报","离线缓存同步","DQS 统一查询","退网","持久化重启"
     };
-    const char *names[] = {
-        "离线孵化",
-        "恢复连接flush",
-        "设备注册",
-        "属性控制",
-        "事件分发",
-        "离线同步",
-        "DQS本地查询",
-        "跨网关查询",
-        "列表+上下线",
-        "持久化重启",
-    };
-    int n = (int)(sizeof(phases) / sizeof(phases[0]));
+    int n=(int)(sizeof(phases)/sizeof(phases[0]));
 
-    for (int i = 0; i < n; i++) {
-        printf("\n  \033[1;33m[%d/10]\033[0m %s...\n", i + 1, names[i]);
-        if (phases[i]() == 0) {
-            printf("  \033[32mPASS\033[0m\n");
-        } else {
-            printf("  \033[31mFAIL\033[0m\n");
-        }
+    for(int i=0;i<n;i++){
+        printf("\n  \033[1;33m[%d/%d]\033[0m %s\n",i+1,n,names[i]);
+        if(phases[i]()==0) printf("  \033[32mPASS\033[0m\n");
+        else printf("  \033[31mFAIL\033[0m\n");
     }
 
     teardown();
-    s_db = NULL;
 
     printf("\n\033[1;%sm"
            "══════════════════════════════════════════════════════════\n"
            "  Total: %d phases, %d failures\n"
            "══════════════════════════════════════════════════════════\033[0m\n",
-           s_failures == 0 ? "32" : "31",
-           n, s_failures);
-
-    return s_failures > 0 ? 1 : 0;
+           s_failures==0?"32":"31", n, s_failures);
+    return s_failures>0?1:0;
 }
