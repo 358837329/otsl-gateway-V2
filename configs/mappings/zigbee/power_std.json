@@ -1,0 +1,9 @@
+{
+  "description": "标准 ZigBee OnOff cluster (0x0006) 实现 Power 能力：下行 0x01=开/0x00=关；上行属性 0x0000 直读。",
+  "mapping_id": "MAP.Power.ZB.Std",
+  "pid": "Power",
+  "protocol": "zigbee",
+  "default": true,
+  "downlink": {"cluster": "0x0006", "set": {"cmd_expr": "value?0x01:0x00", "payload": []}},
+  "uplink": {"cluster": "0x0006", "attr": "0x0000", "data_type": "bool", "transform": "raw"}
+}

@@ -1,0 +1,9 @@
+{
+  "description": "非标 Power 实现 (极性相反)：适用于某些厂商灯具开=0x00、关=0x01 的反逻辑产品。",
+  "mapping_id": "MAP.Power.ZB.Inverse",
+  "pid": "Power",
+  "protocol": "zigbee",
+  "default": false,
+  "downlink": {"cluster": "0x0006", "set": {"cmd_expr": "value?0x00:0x01", "payload": []}},
+  "uplink": {"cluster": "0x0006", "attr": "0x0000", "data_type": "bool", "transform_expr": "!raw"}
+}

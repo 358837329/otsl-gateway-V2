@@ -1,0 +1,9 @@
+{
+  "description": "标准UART协议Power能力实现：帧头0xAA，控制CMD=0x10，单字节0x01/0x00表示开/关。",
+  "mapping_id": "MAP.Power.UART.Std",
+  "pid": "Power",
+  "protocol": "uart",
+  "default": true,
+  "downlink": {"frame_expr": "[0xAA,0x07,0x10,ep,1,0,value?0x01:0x00,crc8(prev)]"},
+  "uplink": {"match": {"header": "0xAA", "cmd": "0x11", "cap_id": "Power"}, "parse_expr": "{ep:bytes[3], value:bytes[6]==1}"}
+}

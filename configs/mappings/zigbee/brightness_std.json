@@ -1,0 +1,9 @@
+{
+  "description": "标准 ZigBee Level Control cluster (0x0008) 实现 Brightness 能力：百分比 0~100 映射到 ZCL 0~254。",
+  "mapping_id": "MAP.Brightness.ZB.Std",
+  "pid": "Brightness",
+  "protocol": "zigbee",
+  "default": true,
+  "downlink": {"cluster": "0x0008", "cmd": "0x04", "payload_expr": "[round(value*254/100),0x00,0x0A]"},
+  "uplink": {"cluster": "0x0008", "attr": "0x0000", "transform_expr": "round(raw*100/254)"}
+}

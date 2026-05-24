@@ -1,0 +1,10 @@
+{
+  "description": "OTSL全局原子能力池：定义所有跨品类可复用的最小能力单元（Cap）的元数据，包括pid、数据类型、范围、单位、读写权限等；Template/Profile/Mapping均通过pid引用此处定义。",
+  "schema_version": "1.6",
+  "capabilities": [
+    {"pid": "Power", "type": "property", "access": "rw", "data_type": "bool", "desc_i18n": "cap.power"},
+    {"pid": "Brightness", "type": "property", "access": "rw", "data_type": "uint8", "range": {"min": 1, "max": 100}, "unit": "%", "desc_i18n": "cap.brightness"},
+    {"pid": "ColorTemp", "type": "property", "access": "rw", "data_type": "uint16", "range": {"min": 2700, "max": 6500}, "unit": "K", "desc_i18n": "cap.color_temp"},
+    {"pid": "Relay", "type": "property", "access": "rw", "data_type": "bool", "desc_i18n": "cap.relay"}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "description": "厂商E私有UART Power实现：帧头0x55、CMD=0x20、payload 0xFF=开/0x00=关、校验XOR。",
+  "mapping_id": "MAP.Power.UART.VendorE",
+  "pid": "Power",
+  "protocol": "uart",
+  "default": false,
+  "downlink": {"frame_expr": "[0x55,0x06,0x20,ep,1,0,value?0xFF:0x00,xor(prev)]"},
+  "uplink": {"match": {"header": "0x55", "cmd": "0x21", "cap_id": "Power"}, "parse_expr": "{ep:bytes[3], value:bytes[6]==0xFF}"}
+}
